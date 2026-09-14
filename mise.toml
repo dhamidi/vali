@@ -1,0 +1,17 @@
+[tasks.build]
+description = "Build and sign Vali.app locally"
+run = "bash scripts/build.sh"
+
+[tasks.test]
+description = "Test the Swift browser core"
+run = "swift test"
+
+[tasks.install]
+description = "Install Vali.app for the current user"
+depends = ["build"]
+run = "bash scripts/install.sh"
+
+[tasks.raycast]
+description = "Build and load the local Raycast extension"
+dir = "raycast"
+run = "bun run dev"

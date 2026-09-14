@@ -1,0 +1,53 @@
+{
+  "$schema": "https://www.raycast.com/schemas/extension.json",
+  "name": "vali",
+  "title": "Vali",
+  "description": "Open web links in a selected Google Chrome profile.",
+  "icon": "vali-forest.png",
+  "author": "dhamidi",
+  "platforms": [
+    "macOS"
+  ],
+  "categories": [
+    "Productivity"
+  ],
+  "license": "MIT",
+  "commands": [
+    {
+      "name": "pick-profile",
+      "title": "Choose Chrome Profile",
+      "subtitle": "Vali",
+      "description": "Open pending links, a supplied URL, or a new window in a Chrome profile.",
+      "mode": "view",
+      "arguments": [
+        {
+          "name": "url",
+          "type": "text",
+          "placeholder": "URL (optional)",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "set-default",
+      "title": "Set Vali as Default Browser",
+      "description": "Ask macOS to use Vali for HTTP and HTTPS links.",
+      "mode": "no-view"
+    }
+  ],
+  "dependencies": {
+    "@raycast/api": "^1.103.0"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.17",
+    "@types/react": "19.0.10",
+    "prettier": "^3.6.0",
+    "typescript": "^5.9.0"
+  },
+  "scripts": {
+    "build": "ray build -e dist",
+    "dev": "ray develop",
+    "check": "tsc --noEmit",
+    "format": "prettier --write src package.json tsconfig.json"
+  }
+}
