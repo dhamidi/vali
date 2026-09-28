@@ -45,7 +45,16 @@ Both `http` and `https` should point to `~/Applications/Vali.app`.
 - **⌘1–⌘9:** open the request in one of the first nine profiles, sorted by name.
 - **⌘⌫:** discard the selected request after confirmation.
 - **Pending requests dropdown:** select another saved request.
+- **⌘L:** show all pending requests with their full links.
 - **Escape:** close the picker. Pending links remain saved.
+
+Run **Pending Links** in Raycast to review the queue directly. Each request shows its links, link count, and age.
+
+- **Return:** choose the request, then select a profile. From the picker's ⌘L list, Return moves the request to the top and goes back to the picker.
+- **⌃X:** discard the request.
+- **⌃⇧X:** clear all pending requests after confirmation.
+
+Clicking a link in the preview sends it to your default browser. If Vali is the default, that adds a new pending request.
 
 Use the optional URL argument to open a specific link. Without that argument or pending links, profile selection opens a new Chrome window.
 

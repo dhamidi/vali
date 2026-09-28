@@ -14,7 +14,27 @@ export interface Profile {
 
 export interface PendingRequest {
   id: string;
+  // Swift's default Date encoding: seconds since 2001-01-01T00:00:00Z.
+  createdAt: number;
   urls: string[];
+}
+
+const appleEpoch = Date.UTC(2001, 0, 1);
+
+export function createdDate(request: PendingRequest): Date {
+  return new Date(appleEpoch + request.createdAt * 1000);
+}
+
+// Newest first, with the selected request moved to the top.
+export function orderPending(
+  pending: PendingRequest[],
+  selectedID?: string,
+): PendingRequest[] {
+  const newest = [...pending].reverse();
+  const selected = newest.find((item) => item.id === selectedID);
+  return selected
+    ? [selected, ...newest.filter((item) => item !== selected)]
+    : newest;
 }
 
 export interface Snapshot {

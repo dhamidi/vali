@@ -12,19 +12,32 @@ import {
   Toast,
 } from "@raycast/api";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Profile, Snapshot, snapshot, vali } from "./vali";
+import { PendingList } from "./pending-list";
+import { orderPending, Profile, Snapshot, snapshot, vali } from "./vali";
 
 export default function Command(
   props: LaunchProps<{ arguments: { url?: string } }>,
 ) {
-  const suppliedURL = props.arguments.url?.trim();
+  // Raycast passes "" for an empty optional argument; treat it as absent.
+  return (
+    <ProfilePicker suppliedURL={props.arguments.url?.trim() || undefined} />
+  );
+}
+
+export function ProfilePicker(props: {
+  suppliedURL?: string;
+  initialSelectedID?: string;
+}) {
+  const { suppliedURL } = props;
   const [data, setData] = useState<Snapshot>();
   const [error, setError] = useState<string>();
-  const [selectedID, setSelectedID] = useState("");
+  const [selectedID, setSelectedID] = useState(props.initialSelectedID ?? "");
   const [busy, setBusy] = useState(false);
   const acting = useRef(false);
-  const request =
-    data?.pending.find((item) => item.id === selectedID) ?? data?.pending[0];
+  // Newest first so a freshly clicked link is preselected instead of a stale
+  // request left by Escape. A request chosen in the pending list moves to the top.
+  const pending = data ? orderPending(data.pending, selectedID) : [];
+  const request = pending.find((item) => item.id === selectedID) ?? pending[0];
 
   const refresh = useCallback(async () => {
     const next = await snapshot();
@@ -138,7 +151,7 @@ export default function Command(
             value={request?.id}
             onChange={setSelectedID}
           >
-            {data.pending.map((item) => (
+            {pending.map((item) => (
               <List.Dropdown.Item
                 key={item.id}
                 value={item.id}
@@ -203,6 +216,16 @@ export default function Command(
                       style={Action.Style.Destructive}
                       shortcut={{ modifiers: ["cmd"], key: "backspace" }}
                       onAction={discard}
+                    />
+                    <Action.Push
+                      title="Show Pending Links"
+                      shortcut={{ modifiers: ["cmd"], key: "l" }}
+                      target={
+                        <PendingList
+                          selectedID={request.id}
+                          onSelect={setSelectedID}
+                        />
+                      }
                     />
                     <Action.CopyToClipboard
                       title="Copy Pending Links"

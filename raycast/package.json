@@ -29,6 +29,13 @@
       ]
     },
     {
+      "name": "pending-links",
+      "title": "Pending Links",
+      "subtitle": "Vali",
+      "description": "Review, choose, discard, or clear links waiting for a Chrome profile.",
+      "mode": "view"
+    },
+    {
       "name": "set-default",
       "title": "Set Vali as Default Browser",
       "description": "Ask macOS to use Vali for HTTP and HTTPS links.",
