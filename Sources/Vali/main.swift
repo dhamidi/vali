@@ -1,4 +1,5 @@
 import AppKit
+import AuthenticationServices
 import OSLog
 import ValiCore
 
@@ -14,17 +15,213 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
+        // Route callbacks first. Then queue the web links. Drop other URLs, so one bad URL does not reject the batch.
+        let web = urls.filter { !authSessions.complete(with: $0) }.compactMap { url -> String? in
+            let value = url.absoluteString
+            return (try? Browser.validate(value)) == nil ? nil : value
+        }
+        guard !web.isEmpty else { return }
         do {
-            try store.enqueue(urls.map(\.absoluteString))
-            guard NSWorkspace.shared.open(Browser.pickerURL) else {
-                throw ValiError.message("Raycast did not open. The links remain in the pending queue.")
-            }
+            try store.enqueue(web)
+            try openPicker()
         } catch {
             // Do not include URLs, profile names, or account details in system logs.
             logger.error("URL dispatch failed. Use the Vali command in Raycast to inspect pending links.")
         }
     }
 }
+
+@MainActor
+func openPicker() throws {
+    guard NSWorkspace.shared.open(Browser.pickerURL) else {
+        throw ValiError.message("Raycast did not open. The links remain in the pending queue.")
+    }
+}
+
+/// Holds a request while its work moves to the main actor. AuthenticationServices owns the object.
+struct SessionRequest: @unchecked Sendable {
+    let request: ASWebAuthenticationSessionRequest
+}
+
+/// Receives sessions from AuthenticationServices. It moves all work to the main actor, in order.
+final class SessionHandler: NSObject, ASWebAuthenticationSessionWebBrowserSessionHandling {
+    func begin(_ request: ASWebAuthenticationSessionRequest!) {
+        guard let request else { return }
+        let box = SessionRequest(request: request)
+        DispatchQueue.main.async { MainActor.assumeIsolated { authSessions.begin(box.request) } }
+    }
+
+    func cancel(_ request: ASWebAuthenticationSessionRequest!) {
+        guard let request else { return }
+        let box = SessionRequest(request: request)
+        DispatchQueue.main.async { MainActor.assumeIsolated { authSessions.cancel(box.request) } }
+    }
+}
+
+/// Runs web authentication sessions in Chrome. Vali holds each session's callback scheme while it runs,
+/// so Chrome sends the callback back to Vali.
+@MainActor
+final class AuthSessions {
+    private var table: AuthSessionTable
+    private var requests: [UUID: ASWebAuthenticationSessionRequest] = [:]
+    private let journal: SessionJournal
+    private let app: URL
+    private var recovery: Task<Void, Never>?
+
+    init(journal: SessionJournal, app: URL) {
+        self.journal = journal
+        self.app = app
+        table = AuthSessionTable(ownPath: app.path)
+    }
+
+    /// Gives back the schemes that a crashed instance held. New sessions wait until this ends.
+    func recover() {
+        let entries: [JournalEntry]
+        do {
+            entries = try journal.read()
+        } catch {
+            logger.error("Vali could not read its session file. It deletes the file.")
+            entries = []
+        }
+        let restores = AuthSessionTable.recovery(from: entries, ownPath: app.path)
+        do { try journal.clear() } catch { logger.error("Vali could not delete its session file.") }
+        guard !restores.isEmpty else { return }
+        recovery = Task { @MainActor in
+            for restore in restores { await give(restore) }
+        }
+    }
+
+    func begin(_ request: ASWebAuthenticationSessionRequest) {
+        let id = request.uuid
+        let url: String
+        let claim: AuthSessionTable.Claim
+        do {
+            url = try Browser.validate(request.url.absoluteString)
+            let scheme = try AuthSessionTable.callbackScheme(callbackScheme(of: request))
+            claim = try table.claim(id: id, scheme: scheme, currentHandler: currentHandler(scheme))
+        } catch {
+            logger.error("Vali rejected a web authentication session. It supports only HTTP or HTTPS pages with a custom-scheme callback.")
+            request.cancelWithError(cancelled)
+            return
+        }
+        requests[id] = request
+        if let displaced = claim.displaced {
+            logger.notice("A new web authentication session replaced an older session for the same callback.")
+            removePending(displaced)
+            requests.removeValue(forKey: displaced.id)?.cancelWithError(cancelled)
+        }
+        do {
+            // Save the handler before Vali takes the scheme, so a crash cannot lose it.
+            try journal.write(table.journal)
+        } catch {
+            logger.error("Vali could not save its session file. It cancels the session.")
+            fail(id)
+            return
+        }
+        Task { @MainActor in
+            await recovery?.value
+            do {
+                try await NSWorkspace.shared.setDefaultApplication(at: app, toOpenURLsWithScheme: claim.session.scheme)
+            } catch {
+                logger.error("macOS did not let Vali take the callback scheme. Vali cancels the session.")
+                fail(id)
+                return
+            }
+            // The session can end while macOS changes the handler.
+            guard table.session(id) != nil else { return }
+            do {
+                let pending = try store.enqueue([url])
+                table.attach(pendingID: pending.id, to: id)
+                try openPicker()
+            } catch {
+                logger.error("Vali could not open the profile picker. Use the Vali command in Raycast to open the pending sign-in.")
+            }
+        }
+    }
+
+    func cancel(_ request: ASWebAuthenticationSessionRequest) {
+        end(request.uuid)
+        // Confirm the cancel. AuthenticationServices sends the next session only after this one ends.
+        request.cancelWithError(cancelled)
+    }
+
+    /// Completes the live session that matches a callback URL. Returns false when no session matches.
+    func complete(with url: URL) -> Bool {
+        guard let session = table.sessions.first(where: { matches($0, url) }),
+              let request = requests[session.id] else {
+            // A stray callback for a scheme that Vali kept has no live session. The caller drops it with other non-web URLs.
+            return false
+        }
+        request.complete(withCallbackURL: url)
+        end(session.id)
+        return true
+    }
+
+    private func matches(_ session: AuthSession, _ url: URL) -> Bool {
+        if #available(macOS 14.4, *), let callback = requests[session.id]?.callback {
+            return callback.matchesURL(url)
+        }
+        return AuthSessionTable.matches(scheme: session.scheme, url)
+    }
+
+    private func fail(_ id: UUID) {
+        let request = requests[id]
+        end(id)
+        request?.cancelWithError(cancelled)
+    }
+
+    private func end(_ id: UUID) {
+        requests.removeValue(forKey: id)
+        guard let (session, restore) = table.release(id) else { return }
+        removePending(session)
+        do { try journal.write(table.journal) } catch { logger.error("Vali could not update its session file.") }
+        if let restore {
+            Task { @MainActor in await give(restore) }
+        }
+    }
+
+    private func removePending(_ session: AuthSession) {
+        // Raycast can deliver or discard the request first. A missing file is not an error.
+        guard let pending = session.pendingID else { return }
+        try? store.remove(pending)
+    }
+
+    private func give(_ restore: SchemeRestore) async {
+        // A new session can take the scheme again before this runs. Keep it for that session.
+        guard table.sessions.allSatisfy({ $0.scheme != restore.scheme }) else { return }
+        do {
+            try await NSWorkspace.shared.setDefaultApplication(
+                at: URL(fileURLWithPath: restore.handler), toOpenURLsWithScheme: restore.scheme
+            )
+        } catch {
+            logger.error("Vali could not give a callback scheme back to its previous app.")
+        }
+    }
+
+    private func currentHandler(_ scheme: String) -> String? {
+        URL(string: "\(scheme)://").flatMap { NSWorkspace.shared.urlForApplication(toOpen: $0)?.path }
+    }
+
+    private var cancelled: Error {
+        NSError(domain: ASWebAuthenticationSessionErrorDomain, code: ASWebAuthenticationSessionError.canceledLogin.rawValue)
+    }
+}
+
+/// Reads the deprecated property through a protocol, so the call site has no deprecation warning.
+/// AuthenticationServices still sets it for custom-scheme sessions.
+private protocol LegacyCallbackScheme {
+    var callbackURLScheme: String? { get }
+}
+extension ASWebAuthenticationSessionRequest: LegacyCallbackScheme {}
+
+private func callbackScheme(of request: ASWebAuthenticationSessionRequest) -> String? {
+    (request as LegacyCallbackScheme).callbackURLScheme
+}
+
+let authSessions = AuthSessions(
+    journal: SessionJournal(file: home.appendingPathComponent("Library/Application Support/Vali/Sessions.json")),
+    app: Bundle.main.bundleURL
+)
 
 func printJSON<T: Encodable>(_ value: T) throws {
     let encoder = JSONEncoder()
@@ -126,9 +323,13 @@ let args = Array(CommandLine.arguments.dropFirst())
 if args.isEmpty || args.first?.hasPrefix("-psn_") == true {
     let app = NSApplication.shared
     let delegate = AppDelegate()
+    // AuthenticationServices can launch Vali for a session. Set the handler before the run loop starts.
+    authSessions.recover()
+    let sessionHandler = SessionHandler()
+    ASWebAuthenticationSessionWebBrowserSessionManager.shared.sessionHandler = sessionHandler
     app.delegate = delegate
     app.run()
-    withExtendedLifetime(delegate) {}
+    withExtendedLifetime((delegate, sessionHandler)) {}
 } else {
     do {
         try runCLI(args)

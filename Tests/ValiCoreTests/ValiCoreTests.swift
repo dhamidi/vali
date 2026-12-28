@@ -145,3 +145,102 @@ func rejectsUnsafeProfileDirectories(value: String) {
     #expect(launches == 1)
     #expect(try store.pending().isEmpty)
 }
+
+private let vali = "/Users/me/Applications/Vali.app"
+private let terminal = "/Applications/Terminal.app"
+
+@Test func claimSavesPreviousHandlerAndReleaseGivesItBack() throws {
+    var table = AuthSessionTable(ownPath: vali)
+    let id = UUID()
+    let claim = try table.claim(id: id, scheme: "Com.Example.ValiTest", currentHandler: terminal)
+    #expect(claim.displaced == nil)
+    #expect(claim.session.scheme == "com.example.valitest")
+    #expect(claim.session.previousHandler == terminal)
+    let pending = UUID()
+    table.attach(pendingID: pending, to: id)
+    #expect(table.journal == [JournalEntry(scheme: "com.example.valitest", previousHandler: terminal)])
+    let released = table.release(id)
+    #expect(released?.session.pendingID == pending)
+    #expect(released?.restore == SchemeRestore(scheme: "com.example.valitest", handler: terminal))
+    #expect(table.sessions.isEmpty)
+    let again = table.release(id)
+    #expect(again == nil)
+}
+
+@Test func schemeWithoutOtherHandlerStaysWithVali() throws {
+    var table = AuthSessionTable(ownPath: vali)
+    let none = UUID(), own = UUID()
+    _ = try table.claim(id: none, scheme: "a.example", currentHandler: nil)
+    // Vali kept this scheme after an earlier session. Vali is not a handler to give back.
+    _ = try table.claim(id: own, scheme: "b.example", currentHandler: vali + "/")
+    let first = table.release(none), second = table.release(own)
+    #expect(first != nil && first?.restore == nil)
+    #expect(second != nil && second?.restore == nil)
+}
+
+@Test func callbacksMatchByCaseInsensitiveScheme() throws {
+    var table = AuthSessionTable(ownPath: vali)
+    let id = UUID()
+    _ = try table.claim(id: id, scheme: "com.ampcode.amp.macos.auth", currentHandler: nil)
+    #expect(table.session(matching: URL(string: "COM.AMPCODE.AMP.MACOS.AUTH://callback?code=1")!)?.id == id)
+    #expect(table.session(matching: URL(string: "com.ampcode.amp.macos.auth:done")!)?.id == id)
+    #expect(table.session(matching: URL(string: "https://example.com/callback")!) == nil)
+    #expect(table.session(matching: URL(string: "com.other.app://callback")!) == nil)
+    table.release(id)
+    // A stray callback after the session ends has no match.
+    #expect(table.session(matching: URL(string: "com.ampcode.amp.macos.auth://late")!) == nil)
+}
+
+@Test(arguments: [nil, "", "http", "HTTPS", "https", "1abc", "bad scheme", "a/b", "ä.example", "a:b"] as [String?])
+func rejectsWebAndInvalidCallbackSchemes(value: String?) {
+    var table = AuthSessionTable(ownPath: vali)
+    #expect(throws: (any Error).self) { try AuthSessionTable.callbackScheme(value) }
+    let claimed = try? table.claim(id: UUID(), scheme: value, currentHandler: terminal)
+    #expect(claimed == nil)
+    #expect(table.sessions.isEmpty)
+}
+
+@Test func newSessionDisplacesOlderSessionAndKeepsOriginalHandler() throws {
+    var table = AuthSessionTable(ownPath: vali)
+    let older = UUID(), newer = UUID(), other = UUID()
+    _ = try table.claim(id: older, scheme: "com.example.valitest", currentHandler: terminal)
+    _ = try table.claim(id: other, scheme: "com.example.other", currentHandler: nil)
+    // Vali holds the scheme now, so the current handler is Vali.
+    let claim = try table.claim(id: newer, scheme: "COM.example.valitest", currentHandler: vali)
+    #expect(claim.displaced?.id == older)
+    #expect(claim.session.previousHandler == terminal)
+    #expect(table.session(older) == nil)
+    #expect(table.sessions.map(\.id) == [other, newer])
+    let olderRelease = table.release(older), newerRelease = table.release(newer)
+    #expect(olderRelease == nil)
+    #expect(newerRelease?.restore == SchemeRestore(scheme: "com.example.valitest", handler: terminal))
+    // The same session cannot claim a second scheme.
+    let duplicate = try? table.claim(id: other, scheme: "com.example.third", currentHandler: nil)
+    #expect(duplicate == nil)
+}
+
+@Test func journalRecoveryGivesBackSavedHandlersOnly() throws {
+    try withDirectory { directory in
+        let journal = SessionJournal(file: directory.appendingPathComponent("Vali/Sessions.json"))
+        #expect(try journal.read().isEmpty)
+        let entries = [
+            JournalEntry(scheme: "com.example.valitest", previousHandler: terminal),
+            JournalEntry(scheme: "com.example.none", previousHandler: nil),
+            JournalEntry(scheme: "com.example.self", previousHandler: vali),
+            JournalEntry(scheme: "https", previousHandler: terminal),
+            JournalEntry(scheme: "COM.example.valitest", previousHandler: "/Applications/Other.app"),
+        ]
+        try journal.write(entries)
+        let attributes = try FileManager.default.attributesOfItem(atPath: journal.file.path)
+        #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+        let text = try String(contentsOf: journal.file, encoding: .utf8)
+        #expect(!text.contains("://"))
+        #expect(try journal.read() == entries)
+        #expect(AuthSessionTable.recovery(from: entries, ownPath: vali) == [
+            SchemeRestore(scheme: "com.example.valitest", handler: terminal),
+        ])
+        try journal.write([])
+        #expect(!FileManager.default.fileExists(atPath: journal.file.path))
+        try journal.clear()
+    }
+}
